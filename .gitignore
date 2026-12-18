@@ -1,0 +1,10 @@
+ikanam-rl.zip
+train/
+validation/
+__pycache__/
+.venv/
+*.pyc
+.DS_Store
+yandex_page.html
+replay.html
+study_out/
