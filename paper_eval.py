@@ -73,35 +73,41 @@ def _apply_place(cmd, cash, positions, books, ticks, resting):
     levels = book["asks"] if side == "BUY" else book["bids"]
     if not levels:
         return cash, positions, False
-    best, avail = levels[0]
-    if side == "BUY" and best > price_ticks:
-        return cash, positions, False
-    if side == "SELL" and best < price_ticks:
-        return cash, positions, False
-    fill = min(qty, avail)
-    if fill <= 0:
-        return cash, positions, False
-    price = best * ticks[s]
-    fee = _fee(price, fill)
-    if side == "BUY":
-        cost = price * fill + fee
-        if cost > cash:
-            fill = max(0, cash // (price + _fee(price, 1)))
-            if fill <= 0:
-                return cash, positions, False
-            fee = _fee(price, fill)
-            cost = price * fill + fee
-        cash -= cost
-        positions[s] = positions.get(s, 0) + fill
-    else:
-        if positions.get(s, 0) < fill:
-            fill = positions.get(s, 0)
-            if fill <= 0:
-                return cash, positions, False
-            fee = _fee(price, fill)
-        cash += price * fill - fee
-        positions[s] -= fill
-    return cash, positions, True
+    remain = qty
+    filled_any = False
+    for best, avail in levels:
+        if remain <= 0:
+            break
+        if side == "BUY" and best > price_ticks:
+            break
+        if side == "SELL" and best < price_ticks:
+            break
+        take = min(remain, avail)
+        if side == "SELL":
+            take = min(take, positions.get(s, 0))
+        if take <= 0:
+            break
+        price = best * ticks[s]
+        if side == "BUY":
+            affordable = 0
+            while affordable < take:
+                nxt = affordable + 1
+                if price * nxt + _fee(price, nxt) > cash:
+                    break
+                affordable = nxt
+            take = affordable
+            if take <= 0:
+                break
+            fee = _fee(price, take)
+            cash -= price * take + fee
+            positions[s] = positions.get(s, 0) + take
+        else:
+            fee = _fee(price, take)
+            cash += price * take - fee
+            positions[s] -= take
+        remain -= take
+        filled_any = True
+    return cash, positions, filled_any
 
 
 def _age_resting(resting, cash, positions, books, ticks):
@@ -153,11 +159,16 @@ def paper_day(day: Path, strategy_path: Path, policy: str = "context"):
     last_value = 2 * cash
     fills = 0
     resting = {}
+    delayed = None
     t0 = time.perf_counter()
     for obs, _action, _reward, done in transitions(day, policy):
         mid2 = _mids(obs, ticks)
         cash, positions, nfill = _age_resting(resting, cash, positions, obs["books"], ticks)
         fills += nfill
+        if delayed is not None:
+            cash, positions, ok = _apply_place(delayed, cash, positions, obs["books"], ticks, resting)
+            fills += int(ok)
+            delayed = None
         reserved_cash = 0
         pending_buys = {s: 0 for s in ticks}
         reserved_pos = {s: 0 for s in ticks}
@@ -191,9 +202,11 @@ def paper_day(day: Path, strategy_path: Path, policy: str = "context"):
         obs["pending"] = []
         obs["open_orders"] = open_orders
         obs["value_half_kopecks"] = _mark_value(cash, positions, mid2)
+        if delayed is None:
+            obs["pending"] = []
         cmd, state = mod.act(obs, state)
-        cash, positions, ok = _apply_place(cmd, cash, positions, obs["books"], ticks, resting)
-        fills += int(ok)
+        if cmd.get("type") != "NOOP":
+            delayed = cmd
         last_value = obs["value_half_kopecks"]
         if done:
             # EOD buyback −0.25%
