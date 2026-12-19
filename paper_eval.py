@@ -220,7 +220,7 @@ def main():
     p.add_argument("--strategy", type=Path, default=Path("strategy.py"))
     p.add_argument("--days", type=int, default=3)
     p.add_argument("--split", choices=["train", "validation"], default="train")
-    p.add_argument("--policy", default="context")
+    p.add_argument("--policy", default="maker")
     args = p.parse_args()
     root = Path(args.split)
     days = sorted(root.glob(f"{args.split}-*.zip"))[: args.days]

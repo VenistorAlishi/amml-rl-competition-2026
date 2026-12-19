@@ -1,227 +1,191 @@
-"""Снайпер по новостям: редкие IOC и быстрый выход в кэш.
+"""Торгуем только собственную недельную сводку эмитента.
 
-Context на части дней в плюсе, но без фильтра Томпсон сливает сотни ₽
-на комиссиях 0.05% и выкупе −0.25%. Оффлайн mid@60с: cost-слова
-(оплат/смет/заказ) без отмены дают край, нейтраль — минус. Поэтому:
+В ленте шуточный заголовок почти ничего не говорит о цене. В конце
+многих сообщений касса приводит долю оплат, отмен, повторных заказов
+или доработок и сравнивает её с прогнозом либо планом. Если цифры
+про «свою сеть», «наши точки» или «свои площадки», расхождение с
+планом за 30–90 секунд сдвигает mid на десятки тиков. Цифры соседней
+сети и конкурентов для нашей бумаги не используем.
 
-1) Лонг только по прямому тегу бумаги и score≥1, спред ≤4 тика.
-2) Держим ≤75 с или до +20 б.п. mid — IOC sell по bid.
-3) Отмена новости / 120 с до close — flatten.
-4) Томпсон выбирает между кэшем и кандидатами; кэш сильно смещён.
+Правило: лучше плана — покупаем IOC, хуже плана — выходим. Слух без
+цифр пропускаем. За 90 секунд до close продаём остаток по bid, чтобы
+не отдавать 0,25% на выкупе.
 """
 
-import numpy as np
+import re
+
+_PCT = re.compile(r"(\d+)\s*%")
+_TAG = re.compile(r"#([A-Z]{4,6})")
+
+_SYM = {
+    "GBLN": "S01", "STDPSS": "S02", "CHVKI": "S03", "MTGLB": "S04",
+    "VZPTR": "S05", "RMNT": "S06", "FLPPN": "S07", "IKSC": "S08",
+    "TNCPK": "S09", "PSVYT": "S10", "MEGA": "S11", "SHLN": "S12",
+    "PRKSH": "S13", "GNMVLR": "S14", "HDBTK": "S15",
+}
+_SEC = {
+    "STROY": "Строительство",
+    "VNPRM": "Военная промышленность",
+    "RITL": "Ритейл",
+    "OBRZ": "Образование",
+    "RZVL": "Развлечения",
+}
+_OWN = ("свою сеть", "наших точек", "своих площадок", "своей сет")
+_NEI = ("соседн", "конкурент")
+_LOWER = (
+    "отменённых заказов", "отмененных заказов",
+    "просроченных оплат",
+    "заявок с доработкой",
+    "расторгнутых договоров",
+)
+_HIGHER = (
+    "оплат в срок",
+    "повторных заказов",
+    "заявок без доработки",
+    "продлённых договоров", "продленных договоров",
+)
 
 
 def init(meta):
     specs = meta["instruments"]
     ticks = {s: specs[s]["tick_size_kopecks"] for s in sorted(specs)}
-    mid2 = {s: 2 * ticks[s] * specs[s]["open_ticks"] for s in ticks}
-    capital = meta["capital_kopecks"]
-    sectors = {s: specs[s]["sector"] for s in ticks}
-    groups = sorted(set(sectors.values()))
-    dim = 14 + len(groups)
+    by_sector = {}
+    for s, spec in specs.items():
+        by_sector.setdefault(spec["sector"], []).append(s)
     return {
-        "seed": meta["seed"],
         "duration": meta["duration_s"],
         "ticks": ticks,
-        "learn": meta.get("learn", True),
-        "capital": capital,
-        "mid2": mid2,
-        "previous": mid2.copy(),
-        "entry_mid2": {},
-        "arm": "",
-        "target": 0,
-        "initial_value2": 2 * capital,
-        "sectors": sectors,
-        "groups": groups,
-        "news": {},
-        "A": {s: np.eye(dim).tolist() for s in ["", *ticks]},
-        "b": {s: [0.0] * dim for s in ["", *ticks]},
-        "flat_from": max(0, meta["duration_s"] - 120),
-        "hold_s": 75,
-        "max_spread": 4,
-        "tp_bp": 20,
+        "capital": meta["capital_kopecks"],
+        "max_order": meta["max_order"],
+        "max_position": meta["max_position"],
+        "fee_bps": meta["fee_bps"],
+        "by_sector": by_sector,
+        "symbols": sorted(specs),
+        "want": {},
+        "until": {},
+        "queue": [],
+        "flat_from": max(0, meta["duration_s"] - 90),
+        "hold_s": 90,
+        "entry_s": 8,
+        "max_spread": 12,
+        "target_lots": 20,
+        "entry_until": {},
     }
 
 
-def _sentiment(text):
+def _scope(text):
     t = text.casefold()
-    demand = any(w in t for w in (
-        "выкуп", "продал", "платн", "заказ", "выруч", "спрос", "аншлаг",
-        "рост", "прибыл", "рекорд", "успех", "открыл", "запуск", "билет",
-        "диагностик", "голосован",
-    ))
-    cost = any(w in t for w in (
-        "оплат", "смет", "расход", "дорог", "заказ", "платн", "выруч",
-    ))
-    bad = any(w in t for w in (
-        "штраф", "убыт", "срыв", "закрыл", "банкрот", "жалоб", "протест",
-        "кризис", "пауз",
-    ))
-    change = any(w in t for w in (
-        "отмен", "перенос", "перенес", "верну", "опроверж", "фейк",
-    ))
-    score = 2 * int(cost) + int(demand) - 2 * int(bad) - 2 * int(change)
-    return demand, cost, change, score
+    own = any(w in t for w in _OWN)
+    nei = any(w in t for w in _NEI)
+    if own and not nei:
+        return "own"
+    if nei and not own:
+        return "nei"
+    return "none"
+
+
+def _pair(text):
+    t = text.casefold()
+    nums = [int(x) for x in _PCT.findall(t)]
+    if len(nums) < 2:
+        return None
+    patterns = (
+        (r"прогноз\w*\s*[—\-:]?\s*(\d+)\s*%.*?отч[её]т\w*\s*[—\-:]?\s*(\d+)\s*%", "ea"),
+        (r"отч[её]т\w*\s*[—\-:]?\s*(\d+)\s*%.*?прогноз\w*\s*[—\-:]?\s*(\d+)\s*%", "ae"),
+        (r"ждал[иа]?\s*(\d+)\s*%.*?(\d+)\s*%", "ea"),
+        (r"(\d+)\s*%.*?ждал[иа]?\s*(\d+)\s*%", "ae"),
+        (r"план\w*.*?залож\w*\s*(\d+)\s*%.*?(\d+)\s*%", "ea"),
+        (r"(\d+)\s*%.*?план\w*.*?залож\w*\s*(\d+)\s*%", "ae"),
+    )
+    for pat, order in patterns:
+        m = re.search(pat, t)
+        if not m:
+            continue
+        a, b = int(m.group(1)), int(m.group(2))
+        return (b, a) if order == "ea" else (a, b)
+    return nums[-1], nums[-2]
+
+
+def _surprise(text):
+    if _scope(text) != "own":
+        return 0
+    t = text.casefold()
+    lower = any(w in t for w in _LOWER)
+    higher = any(w in t for w in _HIGHER)
+    if lower == higher:
+        return 0
+    pair = _pair(text)
+    if not pair:
+        return 0
+    actual, expected = pair
+    if actual == expected:
+        return 0
+    if lower:
+        return 1 if actual < expected else -1
+    return 1 if actual > expected else -1
+
+
+def _targets_from_news(item, state):
+    names = list(item.get("mentioned_symbols") or [])
+    sectors = list(item.get("mentioned_sectors") or [])
+    tags = _TAG.findall(item.get("text", "").splitlines()[-1] if item.get("text") else "")
+    for tag in tags:
+        if tag in _SYM:
+            names.append(_SYM[tag])
+        elif tag in _SEC:
+            sectors.append(_SEC[tag])
+        elif tag == "IKNM":
+            names.extend(state["symbols"])
+    out = []
+    for s in names:
+        if s in state["ticks"] and s not in out:
+            out.append(s)
+    for sec in sectors:
+        for s in state["by_sector"].get(sec, []):
+            if s not in out:
+                out.append(s)
+    return out
 
 
 def _notice(obs, state):
+    step = obs["step"]
     for item in obs["news"]:
-        names = item.get("mentioned_symbols") or []
-        groups = item.get("mentioned_sectors") or []
         text = item.get("headline", "") + " " + item.get("text", "")
-        demand, cost, change, score = _sentiment(text)
-        for s, sector in state["sectors"].items():
-            if s in names or sector in groups or not (names or groups):
-                state["news"][s] = [
-                    obs["step"], int(s in names), int(sector in groups),
-                    int(demand), int(cost), int(change), score,
-                ]
+        surprise = _surprise(text)
+        if not surprise:
+            continue
+        for s in _targets_from_news(item, state):
+            if surprise > 0:
+                state["want"][s] = 1
+                state["until"][s] = step + state["hold_s"]
+                state["entry_until"][s] = step + state["entry_s"]
+                if s not in state["queue"]:
+                    state["queue"].append(s)
+            else:
+                state["want"][s] = 0
+                state["until"][s] = step
+                if s in state["queue"]:
+                    state["queue"] = [x for x in state["queue"] if x != s]
 
 
-def _fresh(obs, state, s):
-    note = state["news"].get(s)
-    if not note:
-        return None
-    age = obs["step"] - note[0]
-    if age < 0 or age >= state["hold_s"]:
-        return None
-    return note, age
-
-
-def _spread_ticks(book):
+def _spread(book):
     if not book["bids"] or not book["asks"]:
         return 10**9
     return book["asks"][0][0] - book["bids"][0][0]
 
 
-def _features(obs, state, s):
-    p = obs["portfolio"]
-    x = [1.0, 1 - obs["step"] / state["duration"], p["free_cash_kopecks"] / max(1, state["capital"])]
-    n_g = len(state["groups"])
-    if not s:
-        return x + [0.0] * (11 + n_g)
-    mid2 = state["mid2"][s]
-    prev = max(1, state["previous"][s])
-    ret = (mid2 / prev - 1) * (10000 / 30)
-    book = obs["books"][s]
-    spread = imbalance = 0.0
-    if book["bids"] and book["asks"]:
-        bid, qb = book["bids"][0]
-        ask, qa = book["asks"][0]
-        spread = 2000 * (ask - bid) / max(1, ask + bid)
-        imbalance = (qb - qa) / max(1, qb + qa)
-    x.extend([
-        max(-3, min(3, ret)), min(3, spread), imbalance,
-        p["positions"][s] * mid2 / (2 * max(1, state["capital"])),
-    ])
-    x.extend(int(g == state["sectors"][s]) for g in state["groups"])
-    fresh = _fresh(obs, state, s)
-    if fresh:
-        note, age = fresh
-        x.extend([1.0, 1 - age / state["hold_s"], note[1], note[3], note[4], note[6] / 2])
-    else:
-        x.extend([0.0] * 6)
-    x.append(int(not book["bids"] or not book["asks"]))
-    return x
+def _reserve(price, fee_bps):
+    return price + (price * fee_bps + 9999) // 10000
 
 
-def _learn(state, reward):
-    s = state["arm"]
-    x = np.asarray(state["chosen_x"], dtype=float)
-    state["A"][s] = (np.asarray(state["A"][s]) + np.outer(x, x)).tolist()
-    state["b"][s] = (np.asarray(state["b"][s]) + reward * x).tolist()
-
-
-def _should_exit(obs, state, s):
-    if obs["step"] >= state["flat_from"]:
-        return True
-    fresh = _fresh(obs, state, s)
-    if not fresh:
-        return True
-    note, _ = fresh
-    if note[5] or note[6] <= 0:
-        return True
-    entry = state["entry_mid2"].get(s)
-    if entry and state["mid2"][s] > 0:
-        if 10000 * (state["mid2"][s] / entry - 1) >= state["tp_bp"]:
-            return True
-    return False
-
-
-def _eligible(obs, state):
-    arms = [""]
-    if obs["step"] >= state["flat_from"]:
-        return arms
-    for s in state["ticks"]:
-        held = obs["portfolio"]["positions"][s] > 0
-        if held and not _should_exit(obs, state, s):
-            arms.append(s)
-            continue
-        fresh = _fresh(obs, state, s)
-        if not fresh:
-            continue
-        note, age = fresh
-        if note[1] < 1 or note[6] < 1 or note[5]:
-            continue
-        if _spread_ticks(obs["books"][s]) > state["max_spread"]:
-            continue
-        book = obs["books"][s]
-        if book["bids"] and book["asks"]:
-            qb, qa = book["bids"][0][1], book["asks"][0][1]
-            if qa > 3 * max(1, qb) and age < 5:
-                continue
-        arms.append(s)
-    return arms
-
-
-def _choose(obs, state, arms, rng):
-    x = np.asarray([_features(obs, state, s) for s in arms], dtype=float)
-    a = np.asarray([state["A"][s] for s in arms], dtype=float)
-    b = np.asarray([state["b"][s] for s in arms], dtype=float)
-    eye = np.eye(a.shape[-1])[None, ...]
-    a = a + 1e-4 * eye
-    lower = np.linalg.cholesky(a)
-    rhs = np.linalg.solve(lower, b[..., None])[..., 0] + 0.3 * rng.standard_normal(b.shape)
-    theta = np.linalg.solve(lower.swapaxes(1, 2), rhs[..., None])[..., 0]
-    scores = (x * theta).sum(axis=1)
-    scores[0] += 0.7
-    if obs["step"] >= state["flat_from"]:
-        scores[0] += 2.0
-    for i, s in enumerate(arms):
-        if not s:
-            continue
-        fresh = _fresh(obs, state, s)
-        if fresh and fresh[0][6] > 0:
-            scores[i] += 0.3 * fresh[0][6]
-    idx = int(np.argmax(scores))
-    state["chosen_x"] = x[idx].tolist()
-    state["previous"] = state["mid2"].copy()
-    return arms[idx]
-
-
-def _reserve(price):
-    return price + (price + 1999) // 2000
-
-
-def _targets(obs, state, arms):
-    p = obs["portfolio"]
-    goals = {"": 0}
-    for s in state["ticks"]:
-        if s not in arms:
-            goals[s] = 0
-            continue
-        held = p["positions"][s]
-        asks = obs["books"][s]["asks"]
-        qty = held
-        if asks and obs["step"] + 1 < state["duration"] and _spread_ticks(obs["books"][s]) <= state["max_spread"]:
-            price = asks[0][0] * state["ticks"][s]
-            unit = _reserve(price)
-            desired = max(1, state["capital"] // (20 * price))
-            qty = min(5, desired, state["capital"] // (5 * unit), held + p["free_cash_kopecks"] // unit)
-        goals[s] = qty or held
-    return goals
+def _refresh_wants(obs, state):
+    step = obs["step"]
+    flat = step >= state["flat_from"]
+    for s in list(state["want"]):
+        if flat or step >= state["until"].get(s, 0):
+            state["want"][s] = 0
+    if flat:
+        state["queue"] = []
 
 
 def _execute(obs, state):
@@ -231,60 +195,70 @@ def _execute(obs, state):
     if any(item["command"]["type"] != "NOOP" for item in obs["pending"]):
         return skip
     p = obs["portfolio"]
-    arm, target = state["arm"], state["target"]
-    for s in state["ticks"]:
-        want = target if arm == s else 0
-        if _should_exit(obs, state, s):
-            want = 0
-        excess = p["positions"][s] - want
+    # сначала выход: отрицательная сводка, конец окна, close
+    for s in state["symbols"]:
+        want = 1 if state["want"].get(s) else 0
+        if want:
+            continue
+        qty = min(p["positions"][s], p["free_positions"][s], state["max_order"])
         bids = obs["books"][s]["bids"]
-        qty = min(excess, p["free_positions"][s], 10)
         if qty > 0 and bids:
-            if s in state["entry_mid2"] and want == 0:
-                state["entry_mid2"].pop(s, None)
             return {
-                "type": "PLACE", "symbol": s, "side": "SELL",
-                "qty_lots": int(qty), "price_ticks": int(bids[0][0]), "tif": "IOC",
+                "type": "PLACE",
+                "symbol": s,
+                "side": "SELL",
+                "qty_lots": int(qty),
+                "price_ticks": int(bids[0][0]),
+                "tif": "IOC",
             }
-    if arm and obs["books"][arm]["asks"] and obs["step"] < state["flat_from"]:
-        if _should_exit(obs, state, arm):
-            return skip
-        if _spread_ticks(obs["books"][arm]) > state["max_spread"]:
-            return skip
-        ask = obs["books"][arm]["asks"][0][0]
-        unit = _reserve(ask * state["ticks"][arm])
-        held2 = sum(q * state["mid2"][s] for s, q in p["positions"].items())
-        budget = min(p["free_cash_kopecks"], state["capital"] // 5 - (held2 + 1) // 2)
-        qty = min(target - p["positions"][arm], 5, budget // unit)
-        if qty > 0:
-            if arm not in state["entry_mid2"]:
-                state["entry_mid2"][arm] = state["mid2"][arm]
-            return {
-                "type": "PLACE", "symbol": arm, "side": "BUY",
-                "qty_lots": int(qty), "price_ticks": int(ask), "tif": "IOC",
-            }
-    return skip
+    # набор по свежему положительному сюрпризу
+    kept = []
+    chosen = None
+    for s in state["queue"]:
+        if chosen is not None:
+            kept.append(s)
+            continue
+        if (not state["want"].get(s) or obs["step"] >= state["flat_from"]
+                or obs["step"] > state["entry_until"].get(s, -1)):
+            continue
+        book = obs["books"][s]
+        held = p["positions"][s] + p["pending_buys"][s]
+        if held >= state["target_lots"]:
+            continue
+        if _spread(book) > state["max_spread"] or not book["asks"]:
+            kept.append(s)
+            continue
+        ask = book["asks"][0][0]
+        price = ask * state["ticks"][s]
+        unit = _reserve(price, state["fee_bps"])
+        qty = min(
+            state["max_order"],
+            state["target_lots"] - held,
+            state["max_position"] - held,
+            p["free_cash_kopecks"] // unit,
+            book["asks"][0][1],
+            10,
+        )
+        if qty <= 0:
+            kept.append(s)
+            continue
+        if held + qty < state["target_lots"]:
+            kept.append(s)
+        chosen = {
+            "type": "PLACE",
+            "symbol": s,
+            "side": "BUY",
+            "qty_lots": int(qty),
+            "price_ticks": int(ask),
+            "tif": "IOC",
+        }
+    state["queue"] = kept
+    return chosen or skip
 
 
 def act(obs, state):
     if not state["capital"]:
         return {"type": "NOOP"}, state
-    for s, tick in state["ticks"].items():
-        book = obs["books"][s]
-        if book["bids"] and book["asks"]:
-            state["mid2"][s] = tick * (book["bids"][0][0] + book["asks"][0][0])
     _notice(obs, state)
-    if obs["step"] % 15 == 0 or obs["news"]:
-        p = obs["portfolio"]
-        value2 = 2 * p["cash_kopecks"] + sum(mid * p["positions"][s] for s, mid in state["mid2"].items())
-        if obs["step"] and state["learn"] and obs["step"] % 30 == 0:
-            reward = 5000 * (value2 - state["initial_value2"]) / max(1, state["capital"])
-            _learn(state, reward)
-            state["initial_value2"] = value2
-        arms = _eligible(obs, state)
-        goals = _targets(obs, state, arms)
-        goals = {s: goals.get(s, 0) for s in arms}
-        rng = np.random.default_rng(obs.get("policy_seed", state["seed"] + obs["step"]))
-        state["arm"] = _choose(obs, state, arms, rng)
-        state["target"] = goals.get(state["arm"], 0)
+    _refresh_wants(obs, state)
     return _execute(obs, state), state
