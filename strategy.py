@@ -10,7 +10,11 @@
 Правило: лучше плана — покупаем IOC с запасом 2 тика, потому что
 команда доходит до биржи через секунду. Набираем до 50 лотов и в
 одной заявке берём видимые продажи до ask+2, чтобы не ждать тонкий
-верх стакана. На учебной истории край держится и при капитале
+верх стакана. Если сводка касается одной бумаги и спред шире 12
+тиков, всё равно покупаем, пока ask не ушёл больше чем на 4 тика
+от первой увиденной цены. В секторной корзине широкий спред
+пропускаем, чтобы первая бумага не забрала секунды у тех, кто уже
+движется. На учебной истории край держится и при капитале
 100 000 ₽, и когда уже снятый нами объём больше не появляется в
 стакане. Хуже плана — выходим. Слух без цифр пропускаем. За 90
 секунд до close продаём остаток по bid, чтобы не отдавать 0,25%
@@ -70,11 +74,13 @@ def init(meta):
         "until": {},
         "queue": [],
         "flat_from": max(0, meta["duration_s"] - 90),
-        "hold_s": 90,
+        "hold_s": 80,
         "entry_s": 8,
         "max_spread": 12,
         "target_lots": 50,
         "entry_until": {},
+        "cap_ask": {},
+        "wide_cap": 4,
     }
 
 
@@ -164,6 +170,7 @@ def _notice(obs, state):
                 state["want"][s] = 1
                 state["until"][s] = step + state["hold_s"]
                 state["entry_until"][s] = step + state["entry_s"]
+                state["cap_ask"].pop(s, None)
                 if s not in state["queue"]:
                     state["queue"].append(s)
             else:
@@ -230,10 +237,21 @@ def _execute(obs, state):
         held = p["positions"][s] + p["pending_buys"][s]
         if held >= state["target_lots"]:
             continue
-        if _spread(book) > state["max_spread"] or not book["asks"]:
+        if not book["asks"]:
             kept.append(s)
             continue
         ask = book["asks"][0][0]
+        if s not in state["cap_ask"]:
+            state["cap_ask"][s] = ask
+        wide = _spread(book) > state["max_spread"]
+        ran = ask > state["cap_ask"][s] + state["wide_cap"]
+        live = sum(
+            1 for x in state["symbols"]
+            if state["want"].get(x) and obs["step"] <= state["entry_until"].get(x, -1)
+        )
+        if wide and (ran or live > 1):
+            kept.append(s)
+            continue
         price = ask * state["ticks"][s]
         unit = _reserve(price, state["fee_bps"])
         depth = 0
